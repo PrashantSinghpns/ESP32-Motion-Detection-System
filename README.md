@@ -1,5 +1,11 @@
 # ESP32 motion detector
 
+[![Firmware checks](https://github.com/PrashantSinghpns/ESP32-Motion-Detection-System/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/PrashantSinghpns/ESP32-Motion-Detection-System/actions/workflows/ci.yml)
+
+![PIR motion input, local ESP32 alarm and optional MQTT notification](docs/system.png)
+
+*AI-generated concept illustration. Use the project pin map for connections.*
+
 A PIR rising edge wakes a FreeRTOS task that drives a local LED and buzzer. Each new trigger extends the alarm by five seconds. An optional MQTT publisher runs separately so a stalled broker connection cannot hold the local outputs on.
 
 ## Run locally
