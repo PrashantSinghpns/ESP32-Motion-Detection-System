@@ -1,73 +1,96 @@
-#include <WiFi.h> // Include the WiFi library
-#include <PubSubClient.h> // Include the PubSubClient library for MQTT
+#include <Arduino.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include "motion.h"
 
-#define PIR_PIN 27
-#define LED_PIN 2
-#define BUZZER_PIN 4
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#define WIFI_SSID ""
+#define WIFI_PASSWORD ""
+#define MQTT_HOST ""
+#define MQTT_PORT 1883
+#endif
 
-// shared variable between the ISR and the main loop
+constexpr int pir = 27, led = 2, buzzer = 4;
+constexpr uint32_t retryMs = 10000;
+constexpr char topic[] = "home/motion";
+TaskHandle_t alarmTask;
+QueueHandle_t events;
+WiFiClient transport;
+PubSubClient mqtt(transport);
+char clientId[32];
+bool onlineMode = false;
 
-volatile bool motionDetected = false; // Flag to indicate motion detection
-
-// ISR Function to handle motion detection
-void IRAM_ATTR pirISR(){
-    motionDetected = true; // Set the motion detected flag to true
+void IRAM_ATTR onMotion() {
+    BaseType_t wake = pdFALSE;
+    vTaskNotifyGiveFromISR(alarmTask, &wake);
+    if (wake) portYIELD_FROM_ISR();
 }
 
-// motion detection function
-void motionTask(void *pvParameters){
-
-    while(1){
-        if(motionDetected){
-            motionDetected = false; // Reset the motion detected flag
-
-            digitalWrite(LED_PIN, HIGH); // Turn on the LED
-            digitalWrite(BUZZER_PIN, HIGH); // Turn on the buzzer
-            Serial.println("motion detected!"); // Print motion detected message
-
-            //MQTT Alert
-            client.publish("home/motion", "Motion Detected!"
-            ); // Publish motion detected message to MQTT topic
-
-            vTaskDelay(
-                pdMS_TO_TICKS(5000)
-            ); // Wait for 5 seconds
-
-            digitalWrite(LED_PIN, LOW); // Turn off the LED
-            digitalWrite(BUZZER_PIN, LOW); // Turn off the buzzer
-
+void handleMotion(void *) {
+    Alert alert;
+    bool previous = false;
+    for (;;) {
+        bool edge = ulTaskNotifyTake(pdTRUE, previous ? pdMS_TO_TICKS(20) : portMAX_DELAY) != 0;
+        uint32_t now = millis();
+        bool active = alert.update(now, edge);
+        if (active != previous) {
+            digitalWrite(led, active);
+            digitalWrite(buzzer, active);
+            previous = active;
         }
-
-        vTaskDelay(
-            pdMS_TO_TICKS(100)
-    ); // Short delay to prevent task hogging CPU
-
+        if (edge) xQueueOverwrite(events, &now);
     }
 }
 
-//setup GPIO pins and Serial communication
-void setup(){
-    Serial.begin(115200); // Start the Serial communication buad rate at 115200
-
-    pinMode(PIR_PIN, INPUT); // Set PIR pin as input
-    pinMode(LED_PIN, OUTPUT); // Set LED pin as output
-    pinMode(BUZZER_PIN, OUTPUT); // Set Buzzer pin as output
+void setup() {
+    Serial.begin(115200);
+    pinMode(pir, INPUT);
+    pinMode(led, OUTPUT);
+    pinMode(buzzer, OUTPUT);
+    digitalWrite(led, LOW);
+    digitalWrite(buzzer, LOW);
+    events = xQueueCreate(1, sizeof(uint32_t));
+    if (!events || xTaskCreate(handleMotion, "alarm", 3072, nullptr, 2, &alarmTask) != pdPASS) {
+        Serial.println("Alarm initialization failed");
+        for (;;) delay(1000);
+    }
+    attachInterrupt(digitalPinToInterrupt(pir), onMotion, RISING);
+    onlineMode = WIFI_SSID[0] && MQTT_HOST[0];
+    if (!onlineMode) {
+        Serial.println("Local alerts only");
+        return;
+    }
+    snprintf(clientId, sizeof(clientId), "pir-%012llx",
+             static_cast<unsigned long long>(ESP.getEfuseMac()));
+    mqtt.setServer(MQTT_HOST, MQTT_PORT);
+    mqtt.setSocketTimeout(2);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
-
-//Attach Interrupt to the PIR sensor pin
-
-attachInterrupt(
-    digitalPinToInterrupt(PIR_PIN), // Attach interrupt to the PIR pin
-    pirISR, // Specify the ISR function to call when motion is detected
-    RISING // Trigger the interrupt when signal goes from LOW to HIGH (motion detected)
-)
-
-// FreeRTOS task creation for motion detection
-xTaskCreate(
-    motionTask // Specify the function to run as a task
-    "MotionTask", // Name of the task
-    2048, // Stack size for the task
-    1, // Priority of the task
-    NULL // Task handle (not used in this case)
-)
+void loop() {
+    static uint32_t lastAttempt = 0;
+    static bool attempted = false;
+    uint32_t stamp;
+    if (onlineMode && WiFi.status() == WL_CONNECTED) {
+        uint32_t now = millis();
+        if (!mqtt.connected() && (!attempted || now - lastAttempt >= retryMs)) {
+            attempted = true;
+            lastAttempt = now;
+            if (!mqtt.connect(clientId)) Serial.printf("MQTT state=%d\n", mqtt.state());
+        }
+        if (mqtt.connected()) mqtt.loop();
+    }
+    if (xQueueReceive(events, &stamp, pdMS_TO_TICKS(20)) == pdTRUE) {
+        Serial.printf("Motion at %lu ms\n", static_cast<unsigned long>(stamp));
+        if (onlineMode) {
+            bool sent = WiFi.status() == WL_CONNECTED && mqtt.connected() &&
+                        static_cast<uint32_t>(millis() - stamp) < Alert::holdMs &&
+                        mqtt.publish(topic, "Motion Detected!");
+            if (!sent) Serial.println("MQTT event dropped");
+        }
+    }
+}
